@@ -1,0 +1,62 @@
+# Zen 5 virtual machine - AWS c8a.8xlarge (spot), NOT isolated: throughput and bit-reproducibility runs
+# AMD EPYC 9R45 (Turin, Zen 5), 32 vCPUs = 32 cores (1 thread per core), 64 GB, sustained 4.5 GHz (AWS figure).
+# Same image and first-boot script as zen5-c8a-metal, without the isolation steps and the reboot.
+#
+# When to use this instead of zen5-c8a-metal:
+#   - multi-threaded tests: zen5-c8a-metal isolates 8-95 with isolcpus=domain, which turns off load
+#     balancing there, so threads that are not pinned one per core can pile onto a few cores;
+#   - results that do not depend on cycle-accurate timing (which bits come out, throughput medians).
+# What a VM gives up: no control of boost or clock (cpufreq is not exposed), memory bandwidth shared
+# with other tenants of the host, and a smaller slice of the machine.
+# First used 2026-12-02 for std::reduce bit drift (hft-central-notes research/reduce-drift-aorus-2026-12-02).
+# Other sizes, same family: edit instance_type (c8a.2xlarge 8 cores, 4xlarge 16, 16xlarge 64, 24xlarge 96);
+# spot in us-east-1 on 2026-12-02: 2xl $0.16, 4xl $0.28, 8xl $0.61, 16xl $0.90, 24xl $1.00/h.
+
+# Instance configuration
+instance_type: "c8a.8xlarge"
+spot_instance: true
+hibernation_enabled: false          # one-time spot request, terminate on interruption
+spot_price: 1.20                    # cap, USD/h; spot was $0.61-0.88 in us-east-1 on 2026-12-02
+
+# Ubuntu 26.04, the image of zen5-c8a-metal (kernel 7.0.0-1018-aws).
+# If AWS retires it, delete ami_id and spotman will take the newest image matching ami_name.
+ami_id: "ami-0c30b7300f5fb34cd"     # us-east-1 only
+ami_name: "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
+os_type: "ubuntu"
+update_os: false
+
+# Storage
+root_volume_size: 40
+root_volume_type: "gp3"
+root_volume_encrypted: false
+
+# A poweroff from inside (the 6 h backstop in the first-boot script) terminates the instance.
+shutdown_behavior: "terminate"
+
+# First boot (as root): 6 h self-poweroff, irqbalance off, perf counters open, g++-14.
+user_data: !include ../scripts/zen5-metal-setup.sh
+
+setup_steps:
+  - name: first-boot setup finished
+    wait_for: test -e /var/lib/zen5-setup-done
+    timeout: 1200
+  - name: report the machine
+    run: |
+      echo "$(nproc) CPUs, $(lscpu | sed -n 's/^Model name: *//p'), $(free -g | awk '/Mem:/{print $2}') GB"
+      echo "cpufreq: $(ls /sys/devices/system/cpu/cpu0/cpufreq 2>/dev/null | tr '\n' ' ' || echo none)"
+      echo "poweroff backstop at $(date -u -d @$(cat /etc/spotman-deadline))"
+
+tags:
+  ApplicationClass: "benchmark"
+  Environment: "experiment"
+  InstanceType: "spot"
+  Purpose: "zen5-vm-throughput"
+  Architecture: "zen5"
+  ManagedBy: "spotman"
+
+# Usage (spotman needs boto3: run it with /data/venv/bin/python spotman ... on the laptop):
+#   ./spotman --region us-east-1 price --profile zen5-c8a-vm
+#   ./spotman --region us-east-1 create --profile zen5-c8a-vm --alias zen5vm --class benchmark --az us-east-1c
+#       creates, waits for SSH and first-boot setup, prints the machine, ~3-5 min.
+#   ssh spotman-zen5vm                                       # work in ~/tmp/<project>
+#   ./spotman --region us-east-1 terminate zen5vm            # when done; the 6 h poweroff is only a backstop
